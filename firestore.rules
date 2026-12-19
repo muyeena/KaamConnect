@@ -1,0 +1,242 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ------------------------------------------------------------------
+    // Helper Functions
+    // ------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        (hasUserDoc() && userDoc().data.role == 'admin')
+      );
+    }
+
+    function isNotBlocked() {
+      return !hasUserDoc() || userDoc().data.isBlocked != true;
+    }
+
+    function isWorker() {
+      return hasUserDoc() && userDoc().data.role == 'worker' && isNotBlocked();
+    }
+
+    function isEmployer() {
+      return hasUserDoc() && userDoc().data.role == 'employer' && isNotBlocked();
+    }
+
+    // ------------------------------------------------------------------
+    // users collection (private account metadata & role)
+    // Sensitive user info is NOT publicly readable.
+    // Users can never self-assign admin role or unblock themselves.
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId)
+        && request.resource.data.role in ['worker', 'employer']
+        && request.resource.data.isBlocked == false
+        && request.resource.data.uid == request.auth.uid;
+
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.isBlocked == resource.data.isBlocked
+        && request.resource.data.uid == resource.data.uid
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // workers collection
+    // Only public worker profiles are readable by visitors/employers.
+    // Workers can only create/update/delete their own profile.
+    // ------------------------------------------------------------------
+    match /workers/{workerId} {
+      allow read: if resource.data.isPublic == true || isOwner(workerId) || isAdmin();
+
+      allow create: if isOwner(workerId)
+        && isWorker()
+        && request.resource.data.uid == request.auth.uid;
+
+      allow update: if isAdmin() || (
+        isOwner(workerId)
+        && isNotBlocked()
+        && request.resource.data.uid == resource.data.uid
+      );
+
+      allow delete: if isOwner(workerId) || isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // employers collection
+    // Basic business info can be read by signed-in users or public listings.
+    // Private edits restricted to owner or admin.
+    // ------------------------------------------------------------------
+    match /employers/{employerId} {
+      allow read: if isOwner(employerId) || isAdmin() || (isSignedIn() && isNotBlocked());
+
+      allow create: if isOwner(employerId)
+        && isEmployer()
+        && request.resource.data.uid == request.auth.uid;
+
+      allow update: if isAdmin() || (
+        isOwner(employerId)
+        && isNotBlocked()
+        && request.resource.data.uid == resource.data.uid
+      );
+
+      allow delete: if isOwner(employerId) || isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // jobs collection
+    // Active jobs are publicly readable for Find Jobs discovery.
+    // Only verified employers can post; only the owning employer or admin
+    // can edit, close, or delete a job listing.
+    // ------------------------------------------------------------------
+    match /jobs/{jobId} {
+      allow read: if resource.data.status == 'active'
+        || (isSignedIn() && resource.data.employerId == request.auth.uid)
+        || isAdmin();
+
+      allow create: if isEmployer()
+        && request.resource.data.employerId == request.auth.uid
+        && request.resource.data.title is string
+        && request.resource.data.title.size() >= 3
+        && request.resource.data.status == 'active';
+
+      allow update: if isAdmin() || (
+        isEmployer()
+        && resource.data.employerId == request.auth.uid
+        && request.resource.data.employerId == resource.data.employerId
+      );
+
+      allow delete: if isAdmin() || (
+        isSignedIn() && resource.data.employerId == request.auth.uid
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // applications collection
+    // Use deterministic document ID `${workerId}_${jobId}` to guarantee
+    // duplicate-application prevention atomically in Firestore!
+    // ------------------------------------------------------------------
+    match /applications/{applicationId} {
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.workerId == request.auth.uid ||
+          resource.data.employerId == request.auth.uid
+        )
+      );
+
+      allow create: if isWorker()
+        && request.resource.data.workerId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && applicationId == (request.auth.uid + '_' + request.resource.data.jobId)
+        && exists(/databases/$(database)/documents/jobs/$(request.resource.data.jobId))
+        && get(/databases/$(database)/documents/jobs/$(request.resource.data.jobId)).data.status == 'active'
+        && request.resource.data.employerId == get(/databases/$(database)/documents/jobs/$(request.resource.data.jobId)).data.employerId;
+
+      allow update: if isAdmin() || (
+        isEmployer()
+        && resource.data.employerId == request.auth.uid
+        && request.resource.data.workerId == resource.data.workerId
+        && request.resource.data.jobId == resource.data.jobId
+        && request.resource.data.employerId == resource.data.employerId
+        && request.resource.data.status in ['pending', 'accepted', 'rejected']
+      );
+
+      allow delete: if isAdmin() || (
+        isSignedIn() && resource.data.workerId == request.auth.uid && resource.data.status == 'pending'
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // savedJobs collection
+    // Deterministic ID `${workerId}_${jobId}` for idempotent save/unsave.
+    // ------------------------------------------------------------------
+    match /savedJobs/{savedId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.workerId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isNotBlocked()
+        && request.resource.data.workerId == request.auth.uid
+        && savedId == (request.auth.uid + '_' + request.resource.data.jobId);
+
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.workerId == request.auth.uid);
+
+      allow update: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // notifications collection
+    // Recipients can read, mark read, and delete their own notifications.
+    // Signed-in users can trigger a notification only when sending as
+    // actorId == request.auth.uid for legitimate actions (apply/status).
+    // ------------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.recipientId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isNotBlocked()
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.recipientId is string
+        && request.resource.data.read == false
+        && request.resource.data.title is string
+        && request.resource.data.message is string;
+
+      allow update: if isAdmin() || (
+        isSignedIn()
+        && resource.data.recipientId == request.auth.uid
+        && request.resource.data.recipientId == resource.data.recipientId
+        && request.resource.data.message == resource.data.message
+      );
+
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.recipientId == request.auth.uid);
+    }
+
+    // ------------------------------------------------------------------
+    // reports collection
+    // Signed-in users can submit reports; only admins can view/resolve.
+    // ------------------------------------------------------------------
+    match /reports/{reportId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.reporterId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isNotBlocked()
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.jobId is string
+        && request.resource.data.reason is string
+        && request.resource.data.status == 'open';
+
+      allow update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------
+    // contactMessages collection (Contact Us form)
+    // ------------------------------------------------------------------
+    match /contactMessages/{msgId} {
+      allow create: if request.resource.data.name is string
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 5;
+      allow read, update, delete: if isAdmin();
+    }
+  }
+}
